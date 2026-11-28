@@ -4,40 +4,48 @@ let socket: Socket | null = null;
 let savedAuthData: { userId?: string; token?: string; trackingToken?: string } = {};
 const activeBookingRooms = new Map<string, string | undefined>(); // bookingId -> optional trackingToken
 let listenersAttached = false;
-let isFetchingToken = false;
+let tokenRequest: { controller: AbortController; promise: Promise<string | null> } | null = null;
+let tokenExpiresAt = 0;
 
 /**
  * Fetches an authenticated, HMAC-signed socket token from the Next.js API.
  */
 export async function fetchSocketToken(): Promise<string | null> {
   if (typeof window === "undefined") return null;
-  if (savedAuthData.token) return savedAuthData.token;
-  if (isFetchingToken) return null;
+  if (savedAuthData.token && (!tokenExpiresAt || tokenExpiresAt > Date.now() + 30_000)) {
+    return savedAuthData.token;
+  }
+  if (tokenRequest) return tokenRequest.promise;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8_000);
+  const promise = (async () => {
+    try {
+      const res = await fetch("/api/socket/token", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (controller.signal.aborted || !data?.success || typeof data.token !== "string") return null;
+
+      savedAuthData.token = data.token;
+      tokenExpiresAt = typeof data.expiresAt === "number" ? data.expiresAt : 0;
+      savedAuthData.userId = data.userId;
+      if (socket && socket.connected) socket.emit("authenticate", { token: data.token });
+      return data.token;
+    } catch (err) {
+      if (!controller.signal.aborted) console.warn("[SocketClient] Failed to fetch socket token:", err);
+      return null;
+    }
+  })();
+  tokenRequest = { controller, promise };
 
   try {
-    isFetchingToken = true;
-    const res = await fetch("/api/socket/token", {
-      headers: { "Cache-Control": "no-cache" },
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (data?.success && data?.token) {
-      savedAuthData.token = data.token;
-      savedAuthData.userId = data.userId;
-      if (socket) {
-        socket.auth = { ...socket.auth, token: data.token, userId: data.userId };
-        if (socket.connected) {
-          socket.emit("authenticate", { token: data.token });
-        }
-      }
-      return data.token;
-    }
-    return null;
-  } catch (err) {
-    console.warn("[SocketClient] Failed to fetch socket token:", err);
-    return null;
+    return await promise;
   } finally {
-    isFetchingToken = false;
+    clearTimeout(timeout);
+    if (tokenRequest?.controller === controller) tokenRequest = null;
   }
 }
 
@@ -109,7 +117,6 @@ export const getSocket = (authData?: { userId?: string; token?: string; tracking
     socket.on("connect", reassertSubscriptions);
     socket.io.on("reconnect", reassertSubscriptions);
   } else if (authData?.token || authData?.userId) {
-    socket.auth = { ...socket.auth, ...authData };
     if (socket.connected) {
       if (authData.token) {
         socket.emit("authenticate", { token: authData.token });
@@ -174,12 +181,74 @@ export const leaveBookingRoom = (bookingId: string) => {
  * Resets socket authentication and cleanly disconnects upon user sign-out.
  */
 export const resetSocketAuth = () => {
+  tokenRequest?.controller.abort();
+  tokenRequest = null;
   savedAuthData = {};
+  tokenExpiresAt = 0;
   activeBookingRooms.clear();
   if (socket) {
-    socket.auth = {};
     socket.disconnect();
     socket = null;
     listenersAttached = false;
   }
 };
+
+/**
+ * Private ride tracking can suspend frequent HTTP polling only after the
+ * gateway confirms admission to this specific participant room.
+ * The legacy subscriptions used by other pages are unchanged.
+ */
+export function watchRiderBookingRoom(s: Socket, bookingId: string, onReady: (ready: boolean) => void) {
+  let disposed = false;
+  let attempt = 0;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+
+  const unavailable = () => {
+    attempt++;
+    clearTimeout(retry);
+    onReady(false);
+  };
+
+  async function join() {
+    if (disposed || !s.connected) return;
+    const version = ++attempt;
+    const scheduleRetry = () => {
+      if (disposed || version !== attempt || !s.connected) return;
+      onReady(false);
+      retry = setTimeout(join, 8_000 + Math.random() * 6_000);
+    };
+    const token = await fetchSocketToken();
+    if (disposed || version !== attempt || !s.connected) return;
+    if (!token) {
+      scheduleRetry();
+      return;
+    }
+
+    s.timeout(5_000).emit("join-booking", { bookingId, token }, (err: Error | null, ack?: {
+      success?: boolean;
+      room?: string;
+      isObserver?: boolean;
+    }) => {
+      if (disposed || version !== attempt || !s.connected) return;
+      if (err || !ack?.success || ack.isObserver || ack.room !== `booking-${bookingId}`) {
+        scheduleRetry();
+        return;
+      }
+      onReady(true);
+    });
+  }
+
+  s.on("connect", join);
+  s.on("disconnect", unavailable);
+  s.on("connect_error", unavailable);
+  void join();
+
+  return () => {
+    disposed = true;
+    clearTimeout(retry);
+    s.off("connect", join);
+    s.off("disconnect", unavailable);
+    s.off("connect_error", unavailable);
+    if (s.connected) s.emit("leave-booking", bookingId);
+  };
+}
