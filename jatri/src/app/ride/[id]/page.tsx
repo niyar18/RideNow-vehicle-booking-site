@@ -12,7 +12,8 @@ import {
 } from "lucide-react";
 import { HomeIcon } from "@/shared/components/icons/AppIcons";
 import Link from "next/link";
-import { getSocket, joinBookingRoom, leaveBookingRoom } from "@/lib/socket";
+import { getSocket, watchRiderBookingRoom } from "@/lib/socket";
+import { startRideTrackingRefresh } from "@/lib/rideTrackingRefresh";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -33,7 +34,7 @@ type BookingStatus =
   | "requested" | "awaiting_payment" | "confirmed"
   | "started"   | "completed"        | "cancelled"
   | "rejected"  | "expired"          | "auto_rematching"
-  | "no_drivers_available" | "scheduled";
+  | "no_drivers_available" | "scheduled" | "payment_failed" | "disputed";
 
 type PaymentStatus = "pending" | "paid" | "cash" | "failed" | "refunded";
 
@@ -113,6 +114,8 @@ const STATUS_CONFIG: Record<BookingStatus, {
   rejected:             { label: "Ride Rejected",       sublabel: "Driver couldn't accept the ride",       dot: "bg-red-400",     mapStatus: "completed" },
   expired:              { label: "Request Expired",     sublabel: "Booking request timed out",             dot: "bg-orange-400",  mapStatus: "completed" },
   auto_rematching:      { label: "Auto Re-matching",    sublabel: "Driver cancelled. Finding a new nearby driver...", dot: "bg-emerald-500 animate-pulse", mapStatus: "arriving" },
+  payment_failed:       { label: "Payment Failed", sublabel: "Payment could not be completed", dot: "bg-red-500", mapStatus: "completed" },
+  disputed:             { label: "Ride Disputed", sublabel: "This ride is no longer active", dot: "bg-zinc-400", mapStatus: "completed" },
   no_drivers_available: { label: "No Drivers",          sublabel: "No nearby drivers accepted",            dot: "bg-red-500",     mapStatus: "completed" },
 };
 
@@ -135,6 +138,7 @@ const REASON_KEY_MAP: Record<string, string> = {
 };
 
 const PEEK_H = 140;
+const FINISHED_RIDES = new Set(["completed", "cancelled", "rejected", "expired", "no_drivers_available", "payment_failed", "disputed"]);
 
 /* ══════════════════════════════════════════════════════════════════════ */
 export default function RidePage() {
@@ -312,7 +316,9 @@ export default function RidePage() {
   const [safetyCheckInError, setSafetyCheckInError] = useState(false);
   const checkInDismissed = useRef(false);
   const [routePolyline, setRoutePolyline] = useState<[number, number][]>([]);
-  const [isSocketConnected, setIsSocketConnected] = useState<boolean>(true);
+  const [isSocketConnected, setIsSocketConnected] = useState(false);
+  const lastLiveGpsAt = useRef(0);
+  const bookingPushRevision = useRef(0);
 
   const handleConfirmSafe = async () => {
     if (safetyLoading) return;
@@ -465,16 +471,23 @@ export default function RidePage() {
   };
 
   /* ── FETCH ── */
-  const fetchBooking = async (silent = false) => {
+  const fetchBooking = async (silent = false, signal?: AbortSignal) => {
+    const revision = bookingPushRevision.current;
     try {
-      if (!silent) setLoading(true);
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
       const res  = await fetch(`/api/booking/${id}`, {
+        signal,
         cache: "no-store",
         headers: { "Cache-Control": "no-cache", Pragma: "no-cache" },
       });
       if (!res.ok) throw new Error("Failed to fetch booking");
       const data = await res.json();
+      if (signal?.aborted || bookingPushRevision.current !== revision) return;
       setBooking(data);
+      if (typeof data.safetyStatus === "string") setSafetyStatus(data.safetyStatus);
 
       const p = extractCoords(data.pickupLocation);
       const d = extractCoords(data.dropLocation);
@@ -484,168 +497,151 @@ export default function RidePage() {
       // Update driver location dynamically from database coords if present
       if (data.driver?.location) {
         const drv = extractCoords(data.driver.location);
-        if (drv) setDriverPos(drv);
+        if (drv && Date.now() - lastLiveGpsAt.current > 20_000) setDriverPos(drv);
       }
     } catch (e) {
-      if (!silent) setError(e instanceof Error ? e.message : "Something went wrong");
+      if (!silent && !signal?.aborted) setError(e instanceof Error ? e.message : "Something went wrong");
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && !signal?.aborted) setLoading(false);
     }
   };
 
-  /* ── FAST POLLING FALLBACK VIA /api/booking/[id]/status ── */
-  const pollBookingStatus = async () => {
-    if (!id) return;
-    try {
-      const res = await fetch(`/api/booking/${id}/status`, {
-        cache: "no-store",
-        headers: { "Cache-Control": "no-cache", Pragma: "no-cache" },
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (!data?.status) return;
-
-      // 1. Update driver coordinates dynamically
-      if (data.driverLocation && Array.isArray(data.driverLocation) && data.driverLocation.length >= 2) {
-        setDriverPos(data.driverLocation);
-      }
-
-      // 2. Sync booking status, driver & payment updates
-      setBooking((prev) => {
-        if (!prev) return null;
-        let hasChanges = false;
-        const updated = { ...prev };
-
-        if (data.status && prev.status !== data.status) {
-          updated.status = data.status;
-          hasChanges = true;
-        }
-        if (data.paymentStatus && prev.paymentStatus !== data.paymentStatus) {
-          updated.paymentStatus = data.paymentStatus;
-          hasChanges = true;
-        }
-        if (data.driver && (!prev.driver || prev.driver._id !== data.driver._id)) {
-          updated.driver = data.driver;
-          hasChanges = true;
-        }
-        if (data.vehicle && !prev.vehicle) {
-          updated.vehicle = data.vehicle;
-          hasChanges = true;
-        }
-        if (data.pickupOtp && !prev.pickupOtp) {
-          updated.pickupOtp = data.pickupOtp;
-          hasChanges = true;
-        }
-        if (data.dropOtp && !prev.dropOtp) {
-          updated.dropOtp = data.dropOtp;
-          hasChanges = true;
-        }
-        if (typeof data.isPanicActive === "boolean" && prev.isPanicActive !== data.isPanicActive) {
-          updated.isPanicActive = data.isPanicActive;
-          hasChanges = true;
-        }
-
-        return hasChanges ? updated : prev;
-      });
-
-      if (data.safetyStatus) {
-        setSafetyStatus(data.safetyStatus);
-      }
-    } catch (err) {
-      console.debug("Status polling fallback error:", err);
-    }
-  };
-
-  useEffect(() => { 
-    fetchBooking(); 
-
-    // Dynamic adaptive polling:
-    // Polls frequently so passenger screen updates with zero delay even on poor cellular connection
-    const pollInterval = isSocketConnected ? 3000 : 2000;
-    const interval = setInterval(() => {
-      pollBookingStatus();
-    }, pollInterval);
-
-    return () => clearInterval(interval);
-  }, [id, isSocketConnected]);
-
-  /* ── SOCKET & ROOM LIFECYCLE ── */
+  // Get the initial authenticated snapshot before starting recovery or joining.
   useEffect(() => {
-    if (!id) return;
-    const bookingIdStr = String(id);
-    const passengerId = (booking?.user as any)?._id || (booking?.user ? String(booking.user) : undefined);
-    const socket = getSocket(passengerId ? { userId: passengerId } : undefined);
-    if (passengerId) {
-      socket.emit("identity", passengerId);
-    }
+    if (typeof id !== "string") return;
+    const controller = new AbortController();
+    lastLiveGpsAt.current = 0;
+    setError(null);
+    setBooking(null);
+    setDriverPos(null);
+    setPickupPos(null);
+    setDropPos(null);
+    void fetchBooking(false, controller.signal);
+    return () => controller.abort();
+  }, [id]);
 
-    // Register room with auto-rejoin on reconnect
-    joinBookingRoom(bookingIdStr);
+  const canTrack = !loading && !error && booking?._id === id && !FINISHED_RIDES.has(booking?.status ?? "");
 
-    setIsSocketConnected(socket.connected);
+  useEffect(() => {
+    if (typeof id !== "string" || !canTrack) return;
+    const bookingId = id;
+    const socket = getSocket();
+    setIsSocketConnected(false);
 
-    const onConnect = () => {
-      setIsSocketConnected(true);
-      fetchBooking(true);
-    };
-    const onDisconnect = () => setIsSocketConnected(false);
-    const onConnectError = () => setIsSocketConnected(false);
+    const refresh = startRideTrackingRefresh({
+      visible: !document.hidden,
+      refresh: async (signal) => {
+        const revision = bookingPushRevision.current;
+        const res = await fetch(`/api/booking/${bookingId}/status`, { cache: "no-store", signal });
+        if ([401, 403, 404].includes(res.status)) {
+          if (!signal.aborted) {
+            setError("This ride is no longer available.");
+            refresh.stop();
+          }
+          return true;
+        }
+        if (!res.ok) return false;
+        const data = await res.json();
+        if (signal.aborted || !data?.status) return false;
+        // A snapshot already in flight must not overwrite a newer push.
+        if (revision !== bookingPushRevision.current) return true;
 
-    socket.on("connect", onConnect);
-    socket.on("disconnect", onDisconnect);
-    socket.on("connect_error", onConnectError);
+        if (Date.now() - lastLiveGpsAt.current > 20_000) {
+          setDriverPos(Array.isArray(data.driverLocation) ? extractCoords(data.driverLocation) : null);
+        }
+        if (typeof data.safetyStatus === "string") setSafetyStatus(data.safetyStatus);
+        setBooking((prev) => {
+          if (!prev || prev._id !== bookingId) return prev;
+          return {
+            ...prev,
+            status: data.status,
+            paymentStatus: data.paymentStatus ?? prev.paymentStatus,
+            driver: data.driver ? { ...(prev.driver?._id === data.driver._id ? prev.driver : {}), ...data.driver } : undefined,
+            driverMobileNumber: data.driver?.mobileNumber ?? (data.driver ? prev.driverMobileNumber : ""),
+            vehicle: data.vehicle ? { ...(prev.vehicle?.number === data.vehicle.number ? prev.vehicle : {}), ...data.vehicle } : undefined,
+            ...(typeof data.pickupOtp === "string" ? { pickupOtp: data.pickupOtp } : {}),
+            ...(typeof data.dropOtp === "string" ? { dropOtp: data.dropOtp } : {}),
+            isPanicActive: typeof data.isPanicActive === "boolean" ? data.isPanicActive : prev.isPanicActive,
+          };
+        });
+        if (data.status !== "confirmed") setChatOpen(false);
+        return true;
+      },
+    });
+
+    const forThisRide = (data: { bookingId?: unknown } | null | undefined) =>
+      String(data?.bookingId ?? "") === bookingId;
 
     const handleDriverLocation = (data: any) => {
-      if (data?.latitude && data?.longitude) {
-        setDriverPos([data.latitude, data.longitude]);
-      }
+      if (!forThisRide(data) || !Number.isFinite(data.latitude) || !Number.isFinite(data.longitude)) return;
+      lastLiveGpsAt.current = Date.now();
+      setDriverPos([data.latitude, data.longitude]);
     };
+
+    // Assignment notices may carry only a driver ID. Render the pushed status
+    // immediately and fetch missing details once, not on a permanent interval.
     const handleBookingUpdated = (data: any) => {
-      setBooking(prev => prev ? { ...prev, ...data } : null);
+      if (!forThisRide(data)) return;
+      bookingPushRevision.current++;
+      const missingDriverDetails = typeof data.driver === "string";
+      const { driver, ...update } = data;
+      setBooking(prev => prev?._id === bookingId
+        ? { ...prev, ...update, ...(missingDriverDetails || driver === undefined ? {} : { driver }) }
+        : prev);
       if (data.status && data.status !== "confirmed") setChatOpen(false);
+      if (missingDriverDetails) refresh.refreshSoon();
     };
-    const handleBookingStatusUpdate = (data: any) => {
-      setBooking(prev => prev ? { ...prev, ...data } : null);
-      if (data.status && data.status !== "confirmed") setChatOpen(false);
+    const handleRematch = (data: any) => {
+      if (forThisRide(data)) refresh.refreshSoon();
     };
-    const handleDriverAssigned = (data: any) => {
-      setBooking(prev => prev ? { ...prev, driver: data.driver, driverMobileNumber: data.driverMobileNumber } : null);
-    };
-    const handleRematchStarted = () => fetchBooking(true);
-    const handleRematchSearching = () => fetchBooking(true);
-    const handleRematchSuccess = () => fetchBooking(true);
     const handleSafetyCheckin = (data: any) => {
-      if (data.safetyStatus) setSafetyStatus(data.safetyStatus);
-      if (data.isPanicActive) setBooking(prev => prev ? { ...prev, isPanicActive: true } : null);
+      if (!forThisRide(data)) return;
+      bookingPushRevision.current++;
+      if (typeof data.safetyStatus === "string") setSafetyStatus(data.safetyStatus);
+      if (typeof data.isPanicActive === "boolean") {
+        setBooking(prev => prev?._id === bookingId ? { ...prev, isPanicActive: data.isPanicActive } : prev);
+      }
     };
 
     socket.on("driver-location", handleDriverLocation);
     socket.on("booking-updated", handleBookingUpdated);
-    socket.on("booking-status-update", handleBookingStatusUpdate);
-    socket.on("driver-assigned", handleDriverAssigned);
-    socket.on("auto-rematch-started", handleRematchStarted);
-    socket.on("auto-rematch-searching", handleRematchSearching);
-    socket.on("auto-rematch-success", handleRematchSuccess);
+    socket.on("booking-status-update", handleBookingUpdated);
+    socket.on("driver-assigned", handleBookingUpdated);
+    socket.on("auto-rematch-started", handleRematch);
+    socket.on("auto-rematch-searching", handleRematch);
+    socket.on("auto-rematch-success", handleRematch);
     socket.on("safety-checkin-updated", handleSafetyCheckin);
+    socket.on("safety-panic-alert", handleSafetyCheckin);
+
+    const stopWatching = watchRiderBookingRoom(socket, bookingId, (ready) => {
+      setIsSocketConnected(ready);
+      refresh.setRoomReady(ready);
+    });
+    const handleVisibility = () => refresh.setVisible(!document.hidden);
+    const handleOnline = () => refresh.refreshSoon();
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("online", handleOnline);
 
     const handleIncomingCall = (data: any) => {
-      if (data && data.callerRole === "driver") {
+      if (forThisRide(data) && data.callerRole === "driver") {
         setIncomingCall({
           isOpen: true,
-          callerName: data.callerName || booking?.driver?.name || "Driver",
+          callerName: data.callerName || "Driver",
           callerRole: "driver",
         });
         playRingTone();
       }
     };
 
-    const handleCallRejected = () => {
+    const handleCallRejected = (data: any) => {
+      if (!forThisRide(data)) return;
       alert("Call was declined.");
       setActiveCall(null);
       setIncomingCall(null);
     };
 
-    const handleCallEnded = () => {
+    const handleCallEnded = (data: any) => {
+      if (!forThisRide(data)) return;
       setActiveCall(null);
       setIncomingCall(null);
     };
@@ -655,23 +651,24 @@ export default function RidePage() {
     socket.on("call-ended", handleCallEnded);
 
     return () => {
-      leaveBookingRoom(bookingIdStr);
-      socket.off("connect", onConnect);
-      socket.off("disconnect", onDisconnect);
-      socket.off("connect_error", onConnectError);
+      refresh.stop();
+      stopWatching();
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("online", handleOnline);
       socket.off("driver-location", handleDriverLocation);
       socket.off("booking-updated", handleBookingUpdated);
-      socket.off("booking-status-update", handleBookingStatusUpdate);
-      socket.off("driver-assigned", handleDriverAssigned);
-      socket.off("auto-rematch-started", handleRematchStarted);
-      socket.off("auto-rematch-searching", handleRematchSearching);
-      socket.off("auto-rematch-success", handleRematchSuccess);
+      socket.off("booking-status-update", handleBookingUpdated);
+      socket.off("driver-assigned", handleBookingUpdated);
+      socket.off("auto-rematch-started", handleRematch);
+      socket.off("auto-rematch-searching", handleRematch);
+      socket.off("auto-rematch-success", handleRematch);
       socket.off("safety-checkin-updated", handleSafetyCheckin);
+      socket.off("safety-panic-alert", handleSafetyCheckin);
       socket.off("incoming-call", handleIncomingCall);
       socket.off("call-rejected", handleCallRejected);
       socket.off("call-ended", handleCallEnded);
     };
-  }, [id]);
+  }, [id, canTrack]);
 
   /* ── ROUTE DEVIATION MONITORING EFFECT ── */
   useEffect(() => {
@@ -835,10 +832,10 @@ export default function RidePage() {
   );
 
   const status      = booking.status;
-  const cfg         = STATUS_CONFIG[status];
+  const cfg         = STATUS_CONFIG[status] ?? STATUS_CONFIG.expired;
   const mapStatus   = cfg.mapStatus;
   const isActive    = ["requested", "awaiting_payment", "confirmed", "started", "scheduled"].includes(status);
-  const isFailed    = ["cancelled", "rejected", "expired", "no_drivers_available"].includes(status);
+  const isFailed    = FINISHED_RIDES.has(status) && status !== "completed";
   const isCompleted = status === "completed";
   /* chat only when driver heading to pickup, not yet started */
   const canChat     = status === "confirmed";

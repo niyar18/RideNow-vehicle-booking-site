@@ -13,9 +13,12 @@ export async function GET(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    await connectDb();
     const session = await auth();
     const currentUserId = session?.user?.id;
+    if (!currentUserId) {
+      return NextResponse.json({ error: "Authentication required" }, { status: 401 });
+    }
+    await connectDb();
 
     const id = (await context.params).id;
     if (!id) {
@@ -32,7 +35,11 @@ export async function GET(
       return NextResponse.json({ status: "expired" }, { status: 404 });
     }
 
-    const isRider = currentUserId && booking.user?.toString() === currentUserId;
+    const isRider = booking.user?.toString() === currentUserId;
+    const isDriver = booking.driver?.toString() === currentUserId;
+    if (!isRider && !isDriver && session?.user?.role !== "admin") {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
 
     // Fetch driver details and live coordinates if assigned
     let driverData: any = null;
