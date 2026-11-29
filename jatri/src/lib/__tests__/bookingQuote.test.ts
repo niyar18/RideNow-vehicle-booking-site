@@ -22,6 +22,9 @@ const mocks = vi.hoisted(() => ({
   emit: vi.fn(),
 }));
 vi.mock("@/auth", () => ({ auth: mocks.authenticate }));
+const reserve = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/h3OfferReservation", () => ({ withH3OfferReservation: reserve }));
+
 vi.mock("@/lib/db", () => ({ default: mocks.db }));
 vi.mock("@/models/fareConfig.model", () => ({
   default: { find: () => ({ lean: mocks.tariffRows }), findOneAndUpdate: mocks.tariffWrites },
@@ -67,7 +70,11 @@ beforeEach(() => {
   mocks.referral.mockResolvedValue({ isEligible: false, discountAmount: 0 });
   mocks.bookingFind.mockResolvedValue(null);
   mocks.match.mockResolvedValue({ success: true, candidates: [{ driverId: "test-driver", vehicleId: "test-vehicle" }] });
-  mocks.bookingCreate.mockImplementation(async (value) => ({ ...value, _id: "test-booking" }));
+  reserve.mockReset();
+  reserve.mockImplementation(async (_driver, _booking, claim) => ({ busy: false, value: await claim({ mockSession: 1 }) }));
+  mocks.bookingCreate.mockImplementation(async (value) => Array.isArray(value)
+    ? value.map((entry) => ({ ...entry, _id: "test-booking" }))
+    : ({ ...value, _id: "test-booking" }));
 });
 
 describe("canonical tariff and eligibility", () => {
@@ -170,11 +177,11 @@ describe("server fare quote and booking", () => {
     const { quote } = await quoteResponse.json();
     const created = await createBooking(makeRequest("/api/booking/create", { ...route, expectedFare: quote.breakdown.totalFare }));
     expect(created.status).toBe(201);
-    expect(mocks.bookingCreate).toHaveBeenCalledWith(expect.objectContaining({
+    expect(mocks.bookingCreate).toHaveBeenCalledWith([expect.objectContaining({
       matchingPolicyVersion: "h3-v1", driver: "test-driver", vehicle: "test-vehicle", status: "requested",
       fare: quote.breakdown.totalFare, candidateDrivers: ["test-driver", "queued-driver-2", "queued-driver-3"],
       dispatchAttemptStartedAt: expect.any(Date), dispatchSearchStartedAt: expect.any(Date),
-    }));
+    })], { session: { mockSession: 1 } });
     expect(mocks.emit).toHaveBeenCalledTimes(1);
     const [[offer]] = mocks.emit.mock.calls;
     expect(offer).toMatchObject({ userId: "test-driver", event: "new-booking" });

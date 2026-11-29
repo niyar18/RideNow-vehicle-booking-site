@@ -13,6 +13,10 @@ vi.mock("@/models/vehicle.model", () => ({ default: {
 vi.mock("@/models/booking.model", () => ({ default: { find: (query: object) => ({ distinct: () => mock.busy(query) }), findById: mock.booking, findOneAndUpdate: mock.claim } }));
 vi.mock("@/models/wallet.model", () => ({ default: { find: (query: object) => ({ select: () => ({ lean: () => mock.wallets(query) }) }) } }));
 
+vi.mock("@/lib/h3OfferReservation", () => ({
+  withH3OfferReservation: async (_driver: unknown, _booking: unknown, claim: (session: unknown) => Promise<unknown>) =>
+    ({ busy: false, value: await claim({ mockSession: 1 }) }),
+}));
 vi.mock("@/lib/socketServerEmit", () => ({ emitSocketEvent: mock.emit }));
 
 const driver = (offset: number, fields: object = {}) => ({
@@ -104,7 +108,7 @@ describe("H3 dispatch candidate policy", () => {
     }), expect.objectContaining({
       $set: expect.objectContaining({ driver: next._id, vehicle: nextVehicle._id }),
       $addToSet: { cancelledDriverIds: old._id },
-    }), { new: true });
+    }), { new: true, session: { mockSession: 1 } });
     expect(mock.emit).toHaveBeenCalledTimes(1);
     expect(mock.emit.mock.calls[0][0]).toMatchObject({ userId: String(next._id), event: "new-booking" });
     expect(mock.emit.mock.calls[0][0].data).not.toHaveProperty("pickupOtp");

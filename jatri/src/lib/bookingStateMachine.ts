@@ -82,8 +82,10 @@ export async function commitBookingRematch(
 ) {
   if (!canRematchBooking(booking.status, actor.role)) return null;
   const replacement = candidates[0];
-  const now = new Date();
-  const claim = async (session?: ClientSession) => Booking.findOneAndUpdate(
+  const claim = (queue: typeof candidates) => async (session?: ClientSession) => {
+    const replacement = queue[0];
+    const now = new Date();
+    return Booking.findOneAndUpdate(
     {
       _id: booking._id,
       ...dispatchSnapshotFilter(booking),
@@ -96,7 +98,7 @@ export async function commitBookingRematch(
         driver: replacement?.driverId ?? null,
         driverMobileNumber: replacement?.driverMobile || "",
         ...(replacement ? { vehicle: replacement.vehicleId } : {}),
-        candidateDrivers: candidates.map((candidate) => candidate.driverId),
+        candidateDrivers: queue.map((candidate) => candidate.driverId),
         currentDriverIndex: 0,
         isAutoRematching: Boolean(replacement),
         cancelledDriverIds: excludedDriverIds,
@@ -108,9 +110,19 @@ export async function commitBookingRematch(
       $inc: { reMatchCount: 1 },
     },
     { new: true, ...(session ? { session } : {}) },
-  );
-  const updatedBooking = replacement ? await claim() : await commitUnfulfilledBooking(booking, claim);
-  if (updatedBooking && !replacement) {
+    );
+  };
+  if (replacement && booking.matchingPolicyVersion === H3_DISPATCH_POLICY) {
+    const { withH3OfferReservation } = await import("@/lib/h3OfferReservation");
+    for (const [index, candidate] of candidates.entries()) {
+      const result = await withH3OfferReservation(candidate.driverId, booking._id as Types.ObjectId, claim(candidates.slice(index)));
+      if (!result.busy) return result.value;
+    }
+  } else if (replacement) {
+    return claim(candidates)();
+  }
+  const updatedBooking = await commitUnfulfilledBooking(booking, claim([]));
+  if (updatedBooking) {
     try {
       await releaseStudentDiscountReservation(updatedBooking._id, updatedBooking.user);
     } catch (error) {

@@ -8,6 +8,8 @@ import { auth } from "@/auth";
 import { calculateCommissionSplit } from "@/lib/commission";
 import { sendPushToUser } from "@/lib/webPush";
 import { findEligibleCandidates } from "@/lib/driverMatchingEngine";
+import { withH3OfferReservation } from "@/lib/h3OfferReservation";
+import { initialDispatchPolicy } from "@/lib/dispatchPilot";
 import { H3_DISPATCH_POLICY } from "@/lib/dispatchRanking";
 import { withoutRiderSecrets } from "@/lib/bookingPrivacy";
 import { idempotency } from "@/lib/idempotency";
@@ -217,7 +219,8 @@ export async function POST(req: Request) {
       excludeDriverIds: session.user.id ? [session.user.id] : [],
       driverPreference: validDriverPreference,
       passengerId: session.user.id,
-      ...(isScheduled ? { matchingPolicyVersion: "v1" } : {}),
+      matchingPolicyVersion: initialDispatchPolicy({ passengerId: session.user.id, scheduled: Boolean(isScheduled),
+        enabled: process.env.DISPATCH_H3_ENABLED, percentage: process.env.DISPATCH_H3_PILOT_PERCENT }),
     });
 
     let nearestVendor: any = null;
@@ -233,6 +236,7 @@ export async function POST(req: Request) {
         name: c.driverName,
         mobileNumber: c.driverMobile,
         distance: c.distanceKm,
+        vehicleId: c.vehicleId,
       }));
     }
 
@@ -306,12 +310,10 @@ export async function POST(req: Request) {
         : undefined;
 
     const h3Offer = !isScheduled && matchResult.matchingPolicyVersion === H3_DISPATCH_POLICY;
-    const offerStartedAt = h3Offer ? new Date() : undefined;
-    const booking = await Booking.create({
+    const draft = {
       user: session.user.id,
       driver: h3Offer ? nearestVendor._id : undefined,
       vehicle: h3Offer ? nearestVehicle._id : undefined,
-      ...(offerStartedAt ? { dispatchSearchStartedAt: offerStartedAt, dispatchAttemptStartedAt: offerStartedAt } : {}),
       pickupAddress: pickupDetails?.formattedAddress || pickup,
       dropAddress: dropDetails?.formattedAddress || drop,
       pickupDetails: pickupDetails
@@ -400,10 +402,34 @@ export async function POST(req: Request) {
           : undefined,
       pickupOtp: generateSecureOtp(4),
       pickupOtpExpires: new Date(Date.now() + 2 * 60 * 60 * 1000), // 2 hours
-      status: isScheduled ? "scheduled" : "requested",
+      status: isScheduled ? "scheduled" as const : "requested" as const,
       driverPreference: validDriverPreference,
       matchingPolicyVersion: h3Offer ? H3_DISPATCH_POLICY : "v1",
-    });
+    };
+
+    let booking;
+    if (h3Offer) {
+      for (let index = 0; index < sortedCandidates.length; index++) {
+        const candidate = sortedCandidates[index];
+        const reserved = await withH3OfferReservation(candidate._id, undefined, async (session) => {
+          const offeredAt = new Date();
+          const [created] = await Booking.create([{
+            ...draft, driver: candidate._id, vehicle: candidate.vehicleId, driverMobileNumber: candidate.mobileNumber || "",
+            candidateDrivers: sortedCandidates.slice(index).map((entry) => entry._id),
+            dispatchSearchStartedAt: offeredAt, dispatchAttemptStartedAt: offeredAt,
+          }], { session });
+          return created;
+        });
+        if (!reserved.busy) {
+          booking = reserved.value;
+          sortedCandidates = sortedCandidates.slice(index);
+          break;
+        }
+      }
+      if (!booking) throw new FareQuoteError("Drivers nearby are handling other ride requests. Please try again.", 503, { noDriversAvailable: true });
+    } else {
+      booking = await Booking.create(draft);
+    }
 
     unattachedStudentReservation = null;
 

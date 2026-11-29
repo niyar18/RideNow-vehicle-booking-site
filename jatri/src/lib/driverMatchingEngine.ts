@@ -1,3 +1,5 @@
+import { withH3OfferReservation } from "@/lib/h3OfferReservation";
+import type { ClientSession } from "mongoose";
 /**
  * RideNow Driver Matching Engine (Phase 5 Architecture)
  * Responsible for driver eligibility filtering, location freshness checks,
@@ -507,9 +509,9 @@ export async function escalateToNextCandidate(
   const dispatch = async (
     driverId: Types.ObjectId, driverMobileNumber: string, index: number,
     extra: { candidateDrivers?: Types.ObjectId[]; vehicle?: Types.ObjectId } = {},
-  ): Promise<EscalationResult> => {
+  ): Promise<EscalationResult | null> => {
     if (Date.now() >= searchDeadline) return unavailable("The driver search has ended.");
-    const updated = await Booking.findOneAndUpdate(
+    const claim = async (session?: ClientSession) => Date.now() >= searchDeadline ? null : Booking.findOneAndUpdate(
       filter,
       {
         $set: {
@@ -521,8 +523,13 @@ export async function escalateToNextCandidate(
         },
         ...addPreviousDriver,
       },
-      { new: true },
+      { new: true, ...(session ? { session } : {}) },
     );
+    const reservation = booking.matchingPolicyVersion === H3_DISPATCH_POLICY
+      ? await withH3OfferReservation(driverId, booking._id as Types.ObjectId, claim)
+      : { busy: false as const, value: await claim() };
+    if (reservation.busy) return null;
+    const updated = reservation.value;
     if (!updated) return changed("This offer changed while it was being dispatched.");
     await emitSocketEvent({
       userId: String(driverId),
@@ -557,7 +564,10 @@ export async function escalateToNextCandidate(
           // Recheck the remaining batch together without changing the original road-ETA ordering.
           for (let index = currentIndex + 1; index < candidates.length; index += 1) {
             const next = byId.get(String(candidates[index]));
-            if (next) return dispatch(next.driverId, next.driverMobile, index, { vehicle: next.vehicleId });
+            if (next) {
+              const offered = await dispatch(next.driverId, next.driverMobile, index, { vehicle: next.vehicleId });
+              if (offered) return offered;
+            }
           }
         }
       }
@@ -566,7 +576,7 @@ export async function escalateToNextCandidate(
         if (excludedIds.has(String(candidates[index]))) continue;
         const nextDriver = await User.findById(candidates[index]).select("mobileNumber isOnline");
         if (nextDriver?.isOnline) {
-          return dispatch(nextDriver._id, nextDriver.mobileNumber || "", index);
+          return (await dispatch(nextDriver._id, nextDriver.mobileNumber || "", index)) ?? unavailable("That driver is no longer available.");
         }
       }
     }
@@ -587,12 +597,13 @@ export async function escalateToNextCandidate(
         passengerId: booking.user,
         matchingPolicyVersion: booking.matchingPolicyVersion || "v1",
       });
-      const replacement = freshSweep.candidates[0];
-      if (replacement && Date.now() < searchDeadline) {
-        return dispatch(replacement.driverId, replacement.driverMobile, candidates.length, {
+      for (const [offset, replacement] of freshSweep.candidates.entries()) {
+        if (Date.now() >= searchDeadline) break;
+        const offered = await dispatch(replacement.driverId, replacement.driverMobile, candidates.length + offset, {
           candidateDrivers: [...candidates, ...freshSweep.candidates.map((candidate) => candidate.driverId)],
           vehicle: replacement.vehicleId,
         });
+        if (offered) return offered;
       }
     }
   }

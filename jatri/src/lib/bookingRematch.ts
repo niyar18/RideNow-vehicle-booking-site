@@ -33,7 +33,7 @@ export async function rematchBooking(
   const updatedBooking = await commitBookingRematch(booking, actor, candidates, [...excluded]);
   if (!updatedBooking) return null;
 
-  const replacement = candidates[0];
+  const replacement = candidates.find((candidate) => String(candidate.driverId) === String(updatedBooking.driver));
   if (replacement) {
     await emitSocketEvent({
       userId: replacement.driverId.toString(),
