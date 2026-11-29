@@ -39,11 +39,19 @@ export function dispatchSearchStartedAt(booking: Pick<IBooking, "dispatchSearchS
   return new Date(booking.dispatchSearchStartedAt || booking.createdAt || Date.now()).getTime();
 }
 
-export function currentH3Offer(booking: Pick<IBooking, "driver" | "createdAt" | "dispatchSearchStartedAt" | "dispatchAttemptStartedAt">, actorId: string, now = Date.now()) {
-  const start = dispatchSearchStartedAt(booking);
+type OfferTimes = Pick<IBooking, "createdAt" | "dispatchSearchStartedAt" | "dispatchAttemptStartedAt">;
+
+export function h3OfferExpiresAt(booking: OfferTimes) {
+  const search = new Date(booking.dispatchSearchStartedAt || booking.createdAt).getTime();
   const attempt = booking.dispatchAttemptStartedAt ? new Date(booking.dispatchAttemptStartedAt).getTime() : NaN;
-  return booking.driver?.toString() === actorId &&
-    attempt <= now && now < Math.min(start + DISPATCH_SEARCH_MS, attempt + DISPATCH_ATTEMPT_MS);
+  return Number.isFinite(search) && Number.isFinite(attempt)
+    ? Math.min(search + DISPATCH_SEARCH_MS, attempt + DISPATCH_ATTEMPT_MS)
+    : 0;
+}
+
+export function currentH3Offer(booking: OfferTimes & Pick<IBooking, "driver">, actorId: string, now = Date.now()) {
+  const attempt = booking.dispatchAttemptStartedAt ? new Date(booking.dispatchAttemptStartedAt).getTime() : NaN;
+  return booking.driver?.toString() === actorId && attempt <= now && now < h3OfferExpiresAt(booking);
 }
 
 export function canRematchBooking(status: BookingStatus, actor: "user" | "driver") {
@@ -119,6 +127,7 @@ export interface TransitionContext {
   actorRole: AllowedTransitionRole;
   payload?: Record<string, any>;
   expectedOffer?: DispatchSnapshot;
+  commitAcceptance?: (claim: (session: ClientSession) => Promise<IBooking | null>) => Promise<IBooking | null>;
 }
 
 export interface TransitionResult {
@@ -392,7 +401,10 @@ export async function transitionBookingState(ctx: TransitionContext): Promise<Tr
     updateDoc,
     { new: true, ...(session ? { session } : {}) },
   );
-  const updatedBooking = unfulfilled ? await commitUnfulfilledBooking(currentBooking, claim) : await claim();
+  const updatedBooking = unfulfilled ? await commitUnfulfilledBooking(currentBooking, claim)
+    : ctx.commitAcceptance && actorRole === "driver" && ["driver_assigned", "awaiting_payment", "confirmed"].includes(targetStatus)
+      ? await ctx.commitAcceptance(claim)
+      : await claim();
 
   if (!updatedBooking) {
     const latestBooking = await Booking.findById(bookingId);

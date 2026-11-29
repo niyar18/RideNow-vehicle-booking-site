@@ -157,9 +157,9 @@ test("active trip updates keep private fields on the designated rider delivery o
 test("dispatch offers carry notification details, not the booking record", () => {
   assert.deepEqual(directRidePayload("new-booking", {
     _id: "booking-id", pickupAddress: "Pickup", dropAddress: "Drop-off", fare: 42,
-    pickupOtp: "fixture-code", shareToken: "fixture-token", userMobileNumber: "fixture-number",
+    pickupOtp: "fixture-code", shareToken: "fixture-token", userMobileNumber: "fixture-number", offerExpiresAt: 90_000,
   }), {
-    _id: "booking-id", pickupAddress: "Pickup", dropAddress: "Drop-off", fare: 42,
+    _id: "booking-id", pickupAddress: "Pickup", dropAddress: "Drop-off", fare: 42, offerExpiresAt: 90_000,
   });
 });
 

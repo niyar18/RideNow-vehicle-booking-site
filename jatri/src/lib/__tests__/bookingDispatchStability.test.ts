@@ -1,9 +1,10 @@
+import { driverOfferExpired, driverOfferSecondsRemaining } from "@/lib/driverOfferTiming";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Types } from "mongoose";
 import type { IBooking } from "@/models/booking.model";
 import type { NextRequest } from "next/server";
 import { rematchBooking } from "@/lib/bookingRematch";
-import { transitionBookingState } from "@/lib/bookingStateMachine";
+import { currentH3Offer, h3OfferExpiresAt, transitionBookingState } from "@/lib/bookingStateMachine";
 import { POST as cancelRide } from "@/app/api/booking/[id]/cancel/route";
 
 const f = vi.hoisted(() => ({
@@ -244,4 +245,18 @@ describe("booking dispatch stability", () => {
       expect.objectContaining({ $set: expect.objectContaining({ paymentStatus: "refunded" }) }),
     );
   });
+});
+
+
+it("gives both driver screens the same five seconds as the server on a late H3 offer", () => {
+  const epoch = 1_800_000_000_000;
+  const driver = new Types.ObjectId("507f191e810c19729de860ea");
+  const offer = { driver, createdAt: new Date(epoch), dispatchSearchStartedAt: new Date(epoch), dispatchAttemptStartedAt: new Date(epoch + 85_000) };
+  const expiry = h3OfferExpiresAt(offer);
+  expect(expiry).toBe(epoch + 90_000);
+  expect(driverOfferSecondsRemaining(expiry, epoch + 85_000)).toBe(5);
+  expect(currentH3Offer(offer, String(driver), expiry - 1)).toBe(true);
+  expect(currentH3Offer(offer, String(driver), expiry)).toBe(false);
+  expect(driverOfferExpired({ offerExpiresAt: expiry }, expiry)).toBe(true);
+  expect(driverOfferExpired({}, expiry)).toBe(false);
 });

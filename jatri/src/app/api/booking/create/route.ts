@@ -11,7 +11,7 @@ import { findEligibleCandidates } from "@/lib/driverMatchingEngine";
 import { H3_DISPATCH_POLICY } from "@/lib/dispatchRanking";
 import { withoutRiderSecrets } from "@/lib/bookingPrivacy";
 import { idempotency } from "@/lib/idempotency";
-import { ACTIVE_BOOKING_STATUSES, SEARCHING_BOOKING_STATUSES, STALE_SEARCH_MS, dispatchSearchStartedAt, transitionBookingState } from "@/lib/bookingStateMachine";
+import { h3OfferExpiresAt, ACTIVE_BOOKING_STATUSES, SEARCHING_BOOKING_STATUSES, STALE_SEARCH_MS, dispatchSearchStartedAt, transitionBookingState } from "@/lib/bookingStateMachine";
 import { getRequestId } from "@/lib/apiResponse";
 import { generateSecureOtp } from "@/lib/cryptoOtp";
 import { emitSocketEvent } from "@/lib/socketServerEmit";
@@ -414,7 +414,7 @@ export async function POST(req: Request) {
         await emitSocketEvent({
           userId: candidate._id.toString(),
           event: eventName,
-          data: h3Offer ? withoutRiderSecrets(booking) : booking,
+          data: h3Offer ? { ...withoutRiderSecrets(booking), offerExpiresAt: h3OfferExpiresAt(booking) } : booking,
         });
       } catch (err) {
         console.warn(`Socket emission error to candidate ${candidate._id}:`, err);

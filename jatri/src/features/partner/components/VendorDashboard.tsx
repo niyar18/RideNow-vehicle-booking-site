@@ -44,6 +44,7 @@ import DriverPassengerPreferenceCard from "./DriverPassengerPreferenceCard";
 import dynamic from "next/dynamic";
 import { useTranslation } from "@/context/LanguageContext";
 import { useWakeLock } from "@/shared/hooks/useWakeLock";
+import { driverOfferDeadline, driverOfferExpired, driverOfferSecondsRemaining } from "@/lib/driverOfferTiming";
 import AccessibleDialog from "@/shared/components/AccessibleDialog";
 
 const DriverLocationMap = dynamic(() => import("@/features/maps/components/DriverLocationMap"), { ssr: false });
@@ -895,21 +896,24 @@ function LiveVendorDashboard({ userData, pricing, setShowPricing, showPricing }:
   const [requestError, setRequestError] = useState("");
 
   const pendingOfferId = pendingRequest?._id;
+  const h3Deadline = driverOfferDeadline(pendingRequest);
   useEffect(() => {
-    setRequestCountdown(30);
     setRequestError("");
     if (!pendingOfferId) return;
-    const deadline = Date.now() + 30_000;
-    const interval = setInterval(() => {
-      const value = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    const deadline = h3Deadline ?? Date.now() + 30_000;
+    let interval: ReturnType<typeof setInterval>;
+    const tick = () => {
+      const value = driverOfferSecondsRemaining(deadline);
       setRequestCountdown(value);
       if (value === 0) {
         clearInterval(interval);
-        if (!requestInFlight.current) setPendingRequest(null);
+        if (h3Deadline === null && !requestInFlight.current) setPendingRequest(null);
       }
-    }, 1000);
+    };
+    interval = setInterval(tick, 250);
+    tick();
     return () => clearInterval(interval);
-  }, [pendingOfferId]);
+  }, [pendingOfferId, h3Deadline]);
   const [processingAction, setProcessingAction] = useState<string | null>(null);
   const [rates, setRates] = useState<any>(null);
   const [profilePicture, setProfilePicture] = useState<string | null>(userData?.profilePicture || null);
@@ -990,12 +994,14 @@ function LiveVendorDashboard({ userData, pricing, setShowPricing, showPricing }:
         headers: { "Cache-Control": "no-cache", Pragma: "no-cache" },
       });
       if (requestInFlight.current) return;
-      if (res.data?.bookings && res.data.bookings.length > 0) {
-        setPendingRequest(res.data.bookings[0]);
+      const nextOffer = res.data?.bookings?.find((offer: { offerExpiresAt?: number }) => !driverOfferExpired(offer));
+      if (nextOffer) {
+        setPendingRequest(nextOffer);
       } else {
         // Only clear if the current request is older than 45 seconds or already resolved
         setPendingRequest((prev: any) => {
           if (!prev) return null;
+          if (driverOfferDeadline(prev) !== null) return prev;
           const age = prev.createdAt ? Date.now() - new Date(prev.createdAt).getTime() : 0;
           if (age > 45000) return null;
           return prev;
@@ -1062,7 +1068,7 @@ function LiveVendorDashboard({ userData, pricing, setShowPricing, showPricing }:
     socket.on("connect", handleConnect);
 
     const handleNewBooking = (booking: any) => {
-      if (requestInFlight.current) return;
+      if (requestInFlight.current || driverOfferExpired(booking)) return;
       setPendingRequest(booking);
       playChime();
     };
@@ -1100,7 +1106,7 @@ function LiveVendorDashboard({ userData, pricing, setShowPricing, showPricing }:
   }, [userData?._id]);
 
   const handleRequestAction = async (bookingId: string, action: "accept" | "reject") => {
-    if (requestInFlight.current) return;
+    if (requestInFlight.current || driverOfferExpired(pendingRequest)) return;
     requestInFlight.current = true;
     setRequestError("");
     try {
@@ -2140,6 +2146,10 @@ function LiveVendorDashboard({ userData, pricing, setShowPricing, showPricing }:
 
                 </div>
 
+                {h3Deadline !== null && requestCountdown === 0 && !processingAction && <div className="mx-6 mb-3 text-sm">
+                  <p role="status">This offer has expired.</p>
+                  <button type="button" className="min-h-11 font-semibold underline" onClick={() => setPendingRequest(null)}>Dismiss expired offer</button>
+                </div>}
                 {requestError && <div className="mx-6 mb-3 rounded-[8px] bg-[var(--surface-subtle)] p-3 text-sm">
                   <p role="alert">{requestError}</p>
                   <button type="button" onClick={() => router.push("/partner/active-ride")} className="min-h-11 font-semibold underline">Check active ride</button>

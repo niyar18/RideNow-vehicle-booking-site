@@ -1,6 +1,7 @@
+import { H3_DISPATCH_POLICY } from "@/lib/dispatchRanking";
 import type { IBooking } from "@/models/booking.model";
 import type { IVehicle } from "@/models/vehicle.model";
-import { canRematchBooking, commitBookingRematch } from "@/lib/bookingStateMachine";
+import { h3OfferExpiresAt, canRematchBooking, commitBookingRematch } from "@/lib/bookingStateMachine";
 import { findEligibleCandidates } from "@/lib/driverMatchingEngine";
 import { withoutRiderSecrets } from "@/lib/bookingPrivacy";
 import { emitSocketEvent } from "@/lib/socketServerEmit";
@@ -37,7 +38,8 @@ export async function rematchBooking(
     await emitSocketEvent({
       userId: replacement.driverId.toString(),
       event: "new-booking",
-      data: withoutRiderSecrets(updatedBooking),
+      data: { ...withoutRiderSecrets(updatedBooking), ...(updatedBooking.matchingPolicyVersion === H3_DISPATCH_POLICY
+        ? { offerExpiresAt: h3OfferExpiresAt(updatedBooking) } : {}) },
     });
   }
 

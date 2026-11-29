@@ -30,6 +30,9 @@ export function toDispatchOffer(data) {
       offer[key] = value;
     }
   }
+  if (Number.isSafeInteger(data.offerExpiresAt) && data.offerExpiresAt >= 0) {
+    offer.offerExpiresAt = data.offerExpiresAt;
+  }
   return offer;
 }
 

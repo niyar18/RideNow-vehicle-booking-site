@@ -15,11 +15,35 @@ import { DISPATCH_FRESHNESS_MS, H3_DISPATCH_POLICY } from "@/lib/dispatchRanking
 import { h3VehicleQuery } from "@/lib/h3DriverMatching";
 import { MAX_ALLOWED_PLATFORM_DUES } from "@/lib/driverMatchingEngine";
 
+function competingRideFilter(driverId: string, bookingId: string) {
+  return {
+    driver: new Types.ObjectId(driverId),
+    _id: { $ne: bookingId },
+    $or: [
+      { status: { $in: ["confirmed", "driver_assigned", "driver_arriving", "driver_arrived", "started", "ride_started", "ride_in_progress"] },
+        updatedAt: { $gte: new Date(Date.now() - 2 * 60 * 60_000) } },
+      { status: "awaiting_payment", updatedAt: { $gte: new Date(Date.now() - 10 * 60_000) } },
+    ],
+  };
+}
+
+class DriverBusy extends Error {
+  constructor(readonly bookingId: string) { super("Driver has another active ride"); }
+}
+
+function busyResponse(activeRideId: string) {
+  return NextResponse.json({
+    message: "You already have an active ride. Complete it before accepting another.",
+    errorCode: "DRIVER_BUSY", activeRideId,
+  }, { status: 409 });
+}
+
 export async function POST(
   req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  await connectDb();
+  const db = await connectDb();
+  if (!db) return NextResponse.json({ message: "Ride acceptance is temporarily unavailable." }, { status: 503 });
   const session = await auth();
   const id = (await context.params).id;
 
@@ -119,49 +143,8 @@ export async function POST(
 
   // 2. Concurrency Safety: Ensure driver is not already committed to another active trip within fresh window
   if (actorId && actorRole === "driver") {
-    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
-    const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
-    const driverIdQuery: any[] = [actorId];
-    try {
-      driverIdQuery.push(new Types.ObjectId(actorId));
-    } catch (_) {}
-
-    const activeRide = await Booking.findOne({
-      driver: { $in: driverIdQuery },
-      _id: { $ne: id },
-      $or: [
-        {
-          status: {
-            $in: [
-              "confirmed",
-              "driver_assigned",
-              "driver_arriving",
-              "driver_arrived",
-              "started",
-              "ride_started",
-              "ride_in_progress",
-            ],
-          },
-          updatedAt: { $gte: twoHoursAgo },
-        },
-        {
-          status: "awaiting_payment",
-          updatedAt: { $gte: tenMinutesAgo },
-        },
-      ],
-    });
-
-    if (activeRide) {
-      return NextResponse.json(
-        {
-          message:
-            "You already have an active ride in progress. Complete or conclude your current trip before accepting another.",
-          errorCode: "DRIVER_BUSY",
-          activeRideId: activeRide._id,
-        },
-        { status: 409 }
-      );
-    }
+    const activeRide = await Booking.exists(competingRideFilter(actorId, id));
+    if (activeRide) return busyResponse(String(activeRide._id));
 
     // 3. Platform Dues Enforcement: Check if driver has excessive unpaid platform commission from cash rides
     const driverWallet = await Wallet.findOne({ userId: actorId }).select("platformDues");
@@ -221,14 +204,26 @@ export async function POST(
     payload.pickupOtpExpires = new Date(Date.now() + 60 * 60 * 1000);
   }
 
-  const transitionRes = await transitionBookingState({
-    bookingId: id,
-    targetStatus,
-    actorId,
-    actorRole,
-    expectedOffer: existingBooking,
-    payload,
-  });
+  let transitionRes;
+  try {
+    transitionRes = await transitionBookingState({
+      bookingId: id, targetStatus, actorId, actorRole, expectedOffer: existingBooking, payload,
+      commitAcceptance: actorRole === "driver" ? (claim) => db.transaction(async (session) => {
+        // Serialize all acceptances for this driver, including when the competing ride isn’t H3.
+        // A transaction write conflict retries the check against the committed driver's ride.
+        const lock = await User.updateOne({ _id: actorId }, { $inc: { dispatchAcceptanceVersion: 1 } },
+          { session, timestamps: false });
+        if (lock.matchedCount !== 1) throw new Error("Driver not available");
+        const active = await Booking.exists(competingRideFilter(actorId, id)).session(session);
+        if (active) throw new DriverBusy(String(active._id));
+        return claim(session);
+      }) : undefined,
+    });
+  } catch (error) {
+    if (error instanceof DriverBusy) return busyResponse(error.bookingId);
+    console.error("Ride acceptance could not be committed:", error);
+    return NextResponse.json({ message: "Could not confirm your acceptance. Check your active ride before trying again." }, { status: 503 });
+  }
 
   if (!transitionRes.success) {
     const status = transitionRes.errorCode === "RACE_CONDITION" ? 409 : transitionRes.errorCode === "UNAUTHORIZED" ? 403 : 400;

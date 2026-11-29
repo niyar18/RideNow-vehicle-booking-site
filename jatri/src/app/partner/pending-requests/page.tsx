@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import axios from "axios";
 import Link from "next/link";
 import { motion } from "framer-motion";
+import { driverOfferDeadline, driverOfferExpired, driverOfferSecondsRemaining } from "@/lib/driverOfferTiming";
 import AccessibleDialog from "@/shared/components/AccessibleDialog";
 import {
   MapPin,
@@ -25,6 +26,7 @@ type Booking = {
   dropAddress: string;
   fare: number;
   createdAt: string;
+  offerExpiresAt?: number;
 };
 
 export default function VendorPendingPage() {
@@ -43,10 +45,10 @@ export default function VendorPendingPage() {
   const fetchPendingBookings = async () => {
     try {
       const res = await axios.get("/api/partner/bookings/pending");
-      const list: Booking[] = (res.data.bookings || []).filter((item: Booking) => !dismissed.current.has(item._id));
+      const list: Booking[] = (res.data.bookings || []).filter((item: Booking) => !dismissed.current.has(item._id) && !driverOfferExpired(item));
       setLoadError(false);
       setBookings(list);
-      if (!actionRef.current && list.length > 0) setActiveDispatch((current) => current ?? list[0]);
+      if (!actionRef.current && list.length > 0) setActiveDispatch((current) => current ? (list.find((offer) => offer._id === current._id && driverOfferDeadline(offer) !== null) ?? current) : list[0]);
     } catch {
       setLoadError(true);
     } finally {
@@ -64,7 +66,7 @@ export default function VendorPendingPage() {
     const socket = getSocket();
 
     const handleNewBooking = (booking: Booking) => {
-      if (dismissed.current.has(booking._id)) return;
+      if (dismissed.current.has(booking._id) || driverOfferExpired(booking)) return;
       setBookings((prev) => [booking, ...prev.filter((item) => item._id !== booking._id)]);
       if (!actionRef.current) setActiveDispatch((current) => current ?? booking);
     };
@@ -86,7 +88,7 @@ export default function VendorPendingPage() {
   }, [activeDispatch?._id]);
 
   const respondToOffer = async (bookingId: string, kind: "accept" | "decline") => {
-    if (actionRef.current) return;
+    if (actionRef.current || driverOfferExpired(activeDispatch?._id === bookingId ? activeDispatch : bookings.find((b) => b._id === bookingId))) return;
     const current = { id: bookingId, kind };
     actionRef.current = current;
     setAction(current);
@@ -112,21 +114,27 @@ export default function VendorPendingPage() {
   };
 
   const activeOfferId = activeDispatch?._id;
+  const h3Deadline = driverOfferDeadline(activeDispatch);
   useEffect(() => {
     if (!activeOfferId) return;
-    const deadline = Date.now() + 45_000;
-    setTimeLeft(45);
-    const timer = setInterval(() => {
-      const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    const deadline = h3Deadline ?? Date.now() + 45_000;
+    let timer: ReturnType<typeof setInterval>;
+    const tick = () => {
+      const remaining = driverOfferSecondsRemaining(deadline);
       setTimeLeft(remaining);
       if (remaining === 0) {
         clearInterval(timer);
-        // Never send a competing decline while waiting for the acceptance result.
-        if (!actionRef.current && !uncertain.current.has(activeOfferId)) void respondToOffer(activeOfferId, "decline");
+        // H3 expiry is already authoritative; never turn it into a competing
+        // decline or interfere with an acceptance whose response is pending.
+        if (h3Deadline === null && !actionRef.current && !uncertain.current.has(activeOfferId)) {
+          void respondToOffer(activeOfferId, "decline");
+        }
       }
-    }, 1000);
+    };
+    timer = setInterval(tick, 250);
+    tick();
     return () => clearInterval(timer);
-  }, [activeOfferId]);
+  }, [activeOfferId, h3Deadline]);
 
   const pendingLabel = (id: string, kind: "accept" | "decline") => action?.id === id && action.kind === kind;
 
@@ -225,7 +233,7 @@ export default function VendorPendingPage() {
                       <button
                         type="button"
                         onClick={() => respondToOffer(booking._id, "decline")}
-                        disabled={action !== null}
+                        disabled={action !== null || driverOfferExpired(booking)}
                         className="min-h-11 flex-1 lg:flex-none px-4 sm:px-6 py-2.5 rounded-[8px] border border-[var(--border-default)] bg-[var(--surface-subtle)] text-[var(--text-primary)] text-xs sm:text-sm font-semibold hover:bg-[#e4eeeb] dark:hover:bg-[#2b4160] transition-all duration-200 active:scale-[0.98] disabled:opacity-50 cursor-pointer"
                       >
                         {pendingLabel(booking._id, "decline") ? "Declining…" : "Decline"}
@@ -235,7 +243,7 @@ export default function VendorPendingPage() {
                         type="button"
                         onClick={() => respondToOffer(booking._id, "accept")}
                         aria-label={pendingLabel(booking._id, "accept") ? "Accepting…" : "Accept ride"}
-                        disabled={action !== null}
+                        disabled={action !== null || driverOfferExpired(booking)}
                         className="min-h-11 flex-1 lg:flex-none px-5 sm:px-8 py-2.5 rounded-[8px] bg-[var(--action-bg)] hover:opacity-90 text-[var(--action-fg)] text-xs sm:text-sm font-semibold transition-all duration-200 active:scale-[0.98] disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
                       >
                         {pendingLabel(booking._id, "accept") ? <span role="status">Accepting…</span> : "Accept ride"}
@@ -312,6 +320,14 @@ export default function VendorPendingPage() {
                 </div>
               </div>
 
+              {h3Deadline !== null && timeLeft === 0 && !action && <div className="mb-3 text-sm">
+                <p role="status">This offer has expired.</p>
+                <button type="button" className="min-h-11 font-semibold underline" onClick={() => {
+                  dismissed.current.add(activeDispatch._id);
+                  setBookings((prev) => prev.filter((item) => item._id !== activeDispatch._id));
+                  setActiveDispatch(null);
+                }}>Dismiss expired offer</button>
+              </div>}
               {actionError && <div className="mb-3 rounded-[8px] bg-[var(--surface-subtle)] p-3 text-sm">
                 <p role="alert">{actionError}</p>
                 <Link href="/partner/active-ride" className="inline-flex min-h-11 items-center font-semibold underline">Check active ride</Link>

@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 import { H3_DISPATCH_POLICY } from "@/lib/dispatchRanking";
-import { DISPATCH_ATTEMPT_MS, DISPATCH_SEARCH_MS } from "@/lib/bookingStateMachine";
+import { DISPATCH_ATTEMPT_MS, DISPATCH_SEARCH_MS, h3OfferExpiresAt } from "@/lib/bookingStateMachine";
 import { dispatchOfferProjection } from "@/lib/bookingPrivacy";
 import { auth } from "@/auth";
 import connectDb from "@/lib/db";
@@ -41,13 +41,14 @@ export async function GET() {
 
     /* ===== FETCH PENDING BOOKINGS DISPATCHED TO THIS DRIVER ===== */
     // Match recent unaccepted requests within active dispatch horizon (last 5 minutes)
-    const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
+    const now = Date.now();
+    const fiveMinutesAgo = new Date(now - 5 * 60 * 1000);
     const bookings = await Booking.find({
       $or: [
         {
           matchingPolicyVersion: H3_DISPATCH_POLICY, driver: driver._id,
-          dispatchAttemptStartedAt: { $gt: new Date(Date.now() - DISPATCH_ATTEMPT_MS) },
-          dispatchSearchStartedAt: { $gt: new Date(Date.now() - DISPATCH_SEARCH_MS) },
+          dispatchAttemptStartedAt: { $gt: new Date(now - DISPATCH_ATTEMPT_MS) },
+          dispatchSearchStartedAt: { $gt: new Date(now - DISPATCH_SEARCH_MS) },
         },
         { matchingPolicyVersion: { $ne: H3_DISPATCH_POLICY }, candidateDrivers: driver._id },
         { matchingPolicyVersion: { $ne: H3_DISPATCH_POLICY }, driver: driver._id },
@@ -63,12 +64,16 @@ export async function GET() {
         ],
       }],
     })
-      .select(dispatchOfferProjection)
+      .select(dispatchOfferProjection + " matchingPolicyVersion dispatchAttemptStartedAt dispatchSearchStartedAt")
       .sort({ createdAt: -1 })
       .lean();
 
     return NextResponse.json({
-      bookings: bookings || [],
+      bookings: bookings.flatMap(({ matchingPolicyVersion, dispatchAttemptStartedAt, dispatchSearchStartedAt, ...offer }) => {
+        if (matchingPolicyVersion !== H3_DISPATCH_POLICY) return [offer];
+        const offerExpiresAt = h3OfferExpiresAt({ dispatchAttemptStartedAt, dispatchSearchStartedAt, createdAt: offer.createdAt });
+        return offerExpiresAt > Date.now() ? [{ ...offer, offerExpiresAt }] : [];
+      }),
     });
   } catch (error) {
     console.error("Pending Bookings Error:", error);

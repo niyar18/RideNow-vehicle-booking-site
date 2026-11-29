@@ -85,6 +85,7 @@ socketId:string | null
   dailyCancellationCount?: number;
   lastCancellationDate?: Date;
   dispatchBlockedUntil?: Date;
+  dispatchAcceptanceVersion?: number;
 
   /* ===== COMMON ===== */
 
@@ -345,6 +346,7 @@ const UserSchema = new Schema<IUser>(
     lastCancellationDate: {
       type: Date,
     },
+    dispatchAcceptanceVersion: { type: Number, default: 0 },
     dispatchBlockedUntil: {
       type: Date,
       index: true,

@@ -10,7 +10,7 @@ import Booking, { IBooking } from "@/models/booking.model";
 import Wallet from "@/models/wallet.model";
 import { haversineDistance } from "@/lib/routeUtils";
 import { validateServiceArea } from "@/lib/serviceArea";
-import { DISPATCH_ATTEMPT_MS, DISPATCH_SEARCH_MS, dispatchSearchStartedAt, dispatchSnapshotFilter, transitionBookingState } from "@/lib/bookingStateMachine";
+import { h3OfferExpiresAt, DISPATCH_ATTEMPT_MS, DISPATCH_SEARCH_MS, dispatchSearchStartedAt, dispatchSnapshotFilter, transitionBookingState } from "@/lib/bookingStateMachine";
 import { withoutRiderSecrets } from "@/lib/bookingPrivacy";
 import { emitSocketEvent } from "@/lib/socketServerEmit";
 import { evaluateSafetyMatch, isDriverVerifiedWoman, DriverPreference, DriverPassengerPolicy } from "@/lib/safetyMatching";
@@ -527,7 +527,8 @@ export async function escalateToNextCandidate(
     await emitSocketEvent({
       userId: String(driverId),
       event: "new-booking",
-      data: withoutRiderSecrets(updated),
+      data: { ...withoutRiderSecrets(updated), ...(updated.matchingPolicyVersion === H3_DISPATCH_POLICY
+        ? { offerExpiresAt: h3OfferExpiresAt(updated) } : {}) },
     });
     return {
       success: true,
