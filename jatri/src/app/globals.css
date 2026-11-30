@@ -350,6 +350,36 @@ a, button, select, option, [role="button"] {
     max-width: 100% !important;
     width: 100% !important;
   }
+
+  /* Only print the invoice while its top-level dialog is open. */
+  html:has(> body > #invoice-print-dialog[open]) {
+    background: #ffffff !important;
+    color-scheme: light !important;
+  }
+  body:has(> #invoice-print-dialog[open]) {
+    overflow: visible !important;
+  }
+  body:has(> #invoice-print-dialog[open]) > :not(#invoice-print-dialog) {
+    display: none !important;
+  }
+  #invoice-print-dialog[open] {
+    position: static !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+  }
+  #invoice-print-dialog[open]::backdrop {
+    display: none !important;
+  }
+  #invoice-print-dialog,
+  #invoice-print-dialog .invoice-dialog-layout,
+  #invoice-print-dialog .printable-invoice {
+    max-height: none !important;
+    overflow: visible !important;
+  }
 }
 
 /* Brand Logo Monochrome Treatment for Dark Theme (matches footer) */

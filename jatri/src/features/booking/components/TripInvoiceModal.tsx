@@ -1,9 +1,11 @@
 "use client";
 
-import React, { useRef } from "react";
-import { X, Printer, Download, CheckCircle2, ShieldCheck, Car } from "lucide-react";
-import { motion } from "framer-motion";
-import { BookingDetailsData } from "./TripDetailsModal";
+import { useId } from "react";
+import { createPortal } from "react-dom";
+import { X, Printer, CheckCircle2 } from "lucide-react";
+import AccessibleDialog from "@/shared/components/AccessibleDialog";
+import { PUBLIC_SITE_ORIGIN } from "@/lib/publicSite";
+import type { BookingDetailsData } from "./TripDetailsModal";
 
 interface TripInvoiceModalProps {
   isOpen: boolean;
@@ -16,9 +18,9 @@ export default function TripInvoiceModal({
   onClose,
   booking,
 }: TripInvoiceModalProps) {
-  const invoiceRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
 
-  if (!isOpen || !booking) return null;
+  if (!isOpen || !booking || typeof document === "undefined") return null;
 
   const invoiceNumber = `RN-INV-2026-${booking._id.slice(-6).toUpperCase()}`;
   const invoiceDate = booking.createdAt
@@ -37,7 +39,7 @@ export default function TripInvoiceModal({
   const cgst = totalGst / 2;
   const sgst = totalGst / 2;
 
-  const driverName = booking.driver?.name || "RideNow Partner";
+  const driverName = booking.driver?.name || "Jaatri Partner";
   const vehicleModel = booking.vehicle?.vehicleModel || "Economy Vehicle";
   const vehicleNumber = booking.vehicle?.number || "AS-01-COMMERCIAL";
 
@@ -45,51 +47,46 @@ export default function TripInvoiceModal({
     window.print();
   };
 
-  return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto">
-      <motion.div
-        initial={{ opacity: 0, scale: 0.95, y: 15 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.95, y: 15 }}
-        className="w-full max-w-2xl bg-white rounded-[14px] shadow-2xl border border-[#DED7CA] dark:border-[#24483D] overflow-hidden flex flex-col my-auto max-h-[95vh]"
-      >
+  return createPortal(
+    <AccessibleDialog id="invoice-print-dialog" labelledBy={titleId} onClose={onClose}
+      className="fixed inset-0 m-auto max-h-[calc(100dvh-1rem)] w-[calc(100%-1rem)] max-w-2xl overflow-hidden rounded-[14px] border border-[#DED7CA] bg-white shadow-2xl backdrop:bg-black/70 dark:border-[#24483D]">
+      <div className="invoice-dialog-layout flex max-h-[calc(100dvh-1rem)] flex-col">
         {/* Modal Controls Bar (Hidden during Print) */}
-        <div className="print:hidden bg-[#123D32] dark:bg-[#061A16] border-b border-[#0D3027] dark:border-[#24483D] px-4 py-3 flex items-center justify-between text-white">
-          <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-[#A3E635]" />
-            <h3 className="text-xs sm:text-sm font-bold uppercase tracking-wider font-mono">
-              Tax Invoice Preview • {invoiceNumber}
-            </h3>
+        <div className="print:hidden bg-[#123D32] dark:bg-[#061A16] border-b border-[#0D3027] dark:border-[#24483D] px-3 py-2 sm:px-4 flex items-center justify-between gap-2 text-white">
+          <div className="min-w-0">
+            <h2 id={titleId} data-dialog-heading tabIndex={-1} className="text-xs font-bold uppercase tracking-wider sm:text-sm">
+              Jaatri tax invoice
+            </h2>
+            <p className="mt-0.5 break-words font-mono text-[10px]">{invoiceNumber}</p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <button
+              type="button"
               onClick={handlePrint}
-              className="bg-white hover:bg-[#F7F1E5] text-[#123D32] px-3 py-1.5 text-xs font-bold uppercase tracking-wider rounded-[8px] flex items-center gap-1.5 transition cursor-pointer shadow-xs"
+              className="min-h-11 bg-white hover:bg-[#F7F1E5] text-[#123D32] px-2.5 text-xs font-semibold rounded-[8px] flex items-center gap-1.5 transition cursor-pointer shadow-xs sm:px-3"
             >
-              <Printer size={13} />
+              <Printer size={13} aria-hidden="true" />
               <span>Print / Save PDF</span>
             </button>
             <button
+              type="button"
               onClick={onClose}
-              className="w-10 h-10 sm:w-8 sm:h-8 rounded-[8px] bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition cursor-pointer"
+              className="size-11 rounded-[8px] bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition cursor-pointer"
               aria-label="Close"
             >
-              <X size={18} />
+              <X size={18} aria-hidden="true" />
             </button>
           </div>
         </div>
 
         {/* Printable Invoice Container */}
-        <div
-          ref={invoiceRef}
-          className="p-6 sm:p-8 bg-white overflow-y-auto font-sans text-zinc-900 printable-invoice select-text"
-        >
+        <div className="p-4 sm:p-8 bg-white overflow-y-auto font-sans text-zinc-900 printable-invoice select-text">
           {/* Header */}
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b-2 border-zinc-900 pb-5">
             <div>
               <div className="flex items-center gap-2">
                 <span className="text-xl sm:text-2xl font-black tracking-tight font-sans">
-                  RideNow
+                  Jaatri
                 </span>
                 <span className="bg-zinc-950 text-white text-[9px] font-black uppercase px-1.5 py-0.5">
                   Mobility
@@ -126,7 +123,7 @@ export default function TripInvoiceModal({
                 Billed To (Passenger)
               </p>
               <p className="font-bold text-zinc-900 text-sm">
-                Registered RideNow Rider
+                Registered Jaatri Rider
               </p>
               <p className="text-zinc-600 mt-0.5">
                 Place of Supply: Guwahati, Assam (18)
@@ -271,11 +268,12 @@ export default function TripInvoiceModal({
               2. This is a computer-generated tax invoice and does not require a physical signature.
             </p>
             <p>
-              3. For queries or support, reach out to <span className="font-mono text-zinc-800">support@ridenow.in</span> quoting Invoice No. {invoiceNumber}.
+              3. For invoice help, visit <a href={`${PUBLIC_SITE_ORIGIN}/contact`} className="font-mono text-zinc-800 underline underline-offset-2">www.jaatri.in/contact</a> and quote Invoice No. {invoiceNumber}.
             </p>
           </div>
         </div>
-      </motion.div>
-    </div>
+      </div>
+    </AccessibleDialog>,
+    document.body
   );
 }
