@@ -40,6 +40,19 @@ const PUBLIC_API_ROUTES = [
   "/api/booking/group/join",
 ];
 
+// Page families that use the home/sign-in redirect for anonymous visitors.
+const AUTHENTICATED_PAGE_ROOTS = [
+  "/admin",
+  "/checkout",
+  "/partner",
+  "/partners",
+  "/profile",
+  "/referral",
+  "/ride",
+  "/video-kyc",
+  "/wallet",
+];
+
 const VENDOR_ONBOARDING_START = "/partner/onboard/vehicle";
 
 /* ================= MIDDLEWARE ================= */
@@ -118,7 +131,12 @@ function noCacheResponse(res: NextResponse = NextResponse.next()) {
         )
       );
     }
-    return NextResponse.redirect(new URL("/", req.nextUrl));
+    if (AUTHENTICATED_PAGE_ROOTS.some((root) => pathname === root || pathname.startsWith(root + "/"))) {
+      return NextResponse.redirect(new URL("/", req.nextUrl));
+    }
+    // Fail closed for unclassified pages without telling crawlers that an
+    // unrelated or retired URL has moved to the homepage.
+    return noCacheResponse(new NextResponse("Page not found", { status: 404 }));
   }
 
   const role = session.user?.role;

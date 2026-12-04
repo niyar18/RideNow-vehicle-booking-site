@@ -29,6 +29,8 @@
 
 ---
 
+Unclassified anonymous page URLs return HTTP 404 instead of redirecting to the homepage. Add new protected page families to `AUTHENTICATED_PAGE_ROOTS` in the proxy when they should prompt signed-out users to sign in. API and role checks remain separate.
+
 ## 2. Authenticated Rider Pages (`role: user | vendor | admin`)
 
 | Route | Page File | Access Requirement | Purpose |

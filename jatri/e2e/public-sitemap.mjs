@@ -61,3 +61,15 @@ for (const path of ["/track/seo-fixture-no-live-ride", "/group/join"]) {
   assert.match(html, /<meta\s+name="robots"[^>]*content="[^"]*\bnoindex\b/i);
 }
 console.log("Verified local search titles and unique descriptions, one homepage WebSite entity, and noindex on shared trip/join pages.");
+
+for (const path of ["/jaatri-seo-missing-page", "/partner-terms-retired/old"]) {
+  const response = await fetch(new URL(path, base), { redirect: "manual", signal: AbortSignal.timeout(20_000) });
+  assert.equal(response.status, 404, path + " should not redirect to the homepage");
+  assert.equal(response.headers.get("location"), null);
+}
+for (const path of ["/checkout", "/partners/dashboard", "/ride/seo-fixture-no-live-ride"]) {
+  const response = await fetch(new URL(path, base), { redirect: "manual", signal: AbortSignal.timeout(20_000) });
+  assert.equal(response.status, 307, path + " should still require sign-in");
+  assert.equal(new URL(response.headers.get("location"), base).pathname, "/");
+}
+console.log("Verified missing pages return 404 without changing protected-page redirects.");
